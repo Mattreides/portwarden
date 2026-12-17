@@ -11,6 +11,7 @@ Run: python -m pytest
 import argparse
 import json
 import shlex
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -64,6 +65,24 @@ class FakeHost:
         self.tables = {}     # name -> {chain: [rule dicts]}
         self.handle = 0
         self.killed = []
+        self.signals = []    # (pid, signal) in the order sent
+        self.survivors = set()   # pids that ignore the signal
+        self.respawn = {}        # pid -> pid that takes over its sockets
+
+    def exit_process(self, pid):
+        """A signalled process exits and its sockets close, unless it ignores
+        the signal or something (e.g. systemd Restart=) starts it again."""
+        if pid in self.survivors:
+            return
+        new = self.respawn.get(pid)
+        keep = []
+        for ln in self.listen.splitlines(keepends=True):
+            if f"pid={pid}," in ln:
+                if new:
+                    keep.append(ln.replace(f"pid={pid},", f"pid={new},"))
+                continue
+            keep.append(ln)
+        self.listen = "".join(keep)
 
     # -- nftables ---------------------------------------------------------
     def rules(self, chain):
@@ -178,16 +197,41 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setattr(pw, "STATE_FILE", tmp_path / "state.json")
     monkeypatch.setattr(pw, "LOG_FILE", tmp_path / "portwarden.log")
     monkeypatch.setattr(pw.os, "geteuid", lambda: 0 if h.root else 1000)
+    # cgroup files come from here, never from the real /proc
+    monkeypatch.setattr(pw, "PROC", tmp_path / "proc")
+    # no waiting for a killed process: the fake one exits on the spot
+    monkeypatch.setattr(pw, "KILL_WAIT", 0)
 
     def fake_kill(pid, sig):
         h.killed.append(pid)
+        h.signals.append((pid, sig))
+        h.exit_process(pid)
     monkeypatch.setattr(pw.os, "kill", fake_kill)
     return h
 
 
-def args(action="report", threshold=1, allow_port=(), allow_proc=()):
-    return argparse.Namespace(action=action, threshold=threshold, force=False,
+def args(action="report", threshold=1, allow_port=(), allow_proc=(), force=False):
+    return argparse.Namespace(action=action, threshold=threshold, force=force,
                               allow_port=list(allow_port), allow_proc=list(allow_proc))
+
+
+def write_cgroup(tmp_path, pid, text):
+    d = tmp_path / "proc" / str(pid)
+    d.mkdir(parents=True)
+    (d / "cgroup").write_text(text)
+
+
+SSHD = 'tcp LISTEN 0      128      0.0.0.0:22    0.0.0.0:* users:(("sshd",pid=800,fd=3))\n'
+DEV_SERVER = 'tcp LISTEN 0      128      0.0.0.0:8000  0.0.0.0:* users:(("python3",pid=2231,fd=3))\n'
+
+# Listeners that must never be closed by hand either, and one nobody holds.
+PROTECTED = [
+    "tcp:22",       # sshd: default allowlist by port (and process)
+    "udp:5353",     # avahi-daemon: default allowlist by process
+    "tcp:11987",    # coolercontrold: loopback only, the network cannot reach it
+    "udp:49805",    # WireGuard tunnel (kernel socket)
+    "tcp:9999",     # nothing listening
+]
 
 
 def blocked_ports(h):
@@ -311,6 +355,191 @@ def test_unblock_rejects_bad_spec(host):
         pw.unblock(["icmp:8000"])
 
 
+def test_automatic_block_is_reapplied_after_reboot(host):
+    pw.run(args("block"))
+    assert "pw-tcp-8000" in blocked_ports(host)
+    host.tables = {}                   # nftables rules do not survive a reboot
+    pw.run(args("block"))              # state still says blocked
+    assert "pw-tcp-8000" in blocked_ports(host)
+
+
+def test_automatic_kill_names_the_unit_that_can_restart_it(host, tmp_path, capsys):
+    write_cgroup(tmp_path, 2231, "0::/system.slice/devserver.service\n")
+    pw.run(args("kill"))
+    assert host.killed == [2231]
+    assert "sudo systemctl disable --now devserver.service" in capsys.readouterr().out
+
+
+# --- --kill PROTO:PORT: stop a listener now ---------------------------------
+
+def test_kill_by_hand_terminates_owner_and_reports_closed(host):
+    assert pw.kill_ports(["tcp:8000"], args()) == 0
+    assert host.signals == [(2231, signal.SIGTERM)]
+    assert ("tcp", 8000) not in pw.listeners()
+
+
+def test_kill_by_hand_with_force_sends_sigkill(host):
+    assert pw.kill_ports(["tcp:8000"], args(force=True)) == 0
+    assert host.signals == [(2231, signal.SIGKILL)]
+
+
+def test_kill_by_hand_acts_even_on_a_busy_listener(host):
+    # no idle threshold: naming the port is the decision
+    host.tcp_est = SS_TCP_EST + "0      0      192.168.1.20:8000 192.168.1.7:50122\n"
+    assert pw.kill_ports(["tcp:8000"], args()) == 0
+    assert host.killed == [2231]
+
+
+def test_kill_by_hand_handles_several_ports(host):
+    host.listen = SS_LISTEN + \
+        'tcp LISTEN 0      4096     0.0.0.0:8443  0.0.0.0:* users:(("caddy",pid=900,fd=7))\n'
+    assert pw.kill_ports(["tcp:8000", "tcp:8443"], args()) == 0
+    assert sorted(host.killed) == [900, 2231]
+
+
+@pytest.mark.parametrize("spec", PROTECTED)
+def test_kill_by_hand_refuses_protected_or_absent_listener(host, spec):
+    host.listen = SS_LISTEN + SSHD
+    assert pw.kill_ports([spec], args()) == 1
+    assert host.killed == []
+
+
+def test_kill_by_hand_honours_allow_port(host):
+    assert pw.kill_ports(["tcp:8000"], args(allow_port=[8000])) == 1
+    assert host.killed == []
+
+
+def test_kill_by_hand_honours_allow_proc(host):
+    assert pw.kill_ports(["tcp:8000"], args(allow_proc=["python3"])) == 1
+    assert host.killed == []
+
+
+def test_kill_by_hand_never_signals_pid_1(host):
+    host.listen = 'tcp LISTEN 0 128 0.0.0.0:8000 0.0.0.0:* users:(("tini",pid=1,fd=3))\n'
+    assert pw.kill_ports(["tcp:8000"], args()) == 1
+    assert host.killed == []
+
+
+def test_kill_by_hand_reports_process_that_ignores_sigterm(host, capsys):
+    host.survivors = {2231}
+    assert pw.kill_ports(["tcp:8000"], args()) == 1
+    assert "--force" in capsys.readouterr().out
+
+
+def test_kill_by_hand_reports_service_that_reopens_port(host, tmp_path, capsys):
+    host.respawn = {2231: 2300}        # systemd Restart= brings it straight back
+    write_cgroup(tmp_path, 2231, "0::/system.slice/devserver.service\n")
+    assert pw.kill_ports(["tcp:8000"], args()) == 1
+    out = capsys.readouterr().out
+    assert "pid=2300" in out
+    assert "sudo systemctl disable --now devserver.service" in out
+
+
+def test_kill_by_hand_names_user_service_with_user_command(host, tmp_path, capsys):
+    write_cgroup(tmp_path, 2231,
+                 "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vite.service\n")
+    pw.kill_ports(["tcp:8000"], args())
+    out = capsys.readouterr().out
+    assert "systemctl --user disable --now vite.service" in out
+    assert "sudo systemctl" not in out
+
+
+@pytest.mark.parametrize("spec", ["8000", "icmp:8000", "tcp:", "tcp:0", "tcp:65536", "tcp:80 "])
+def test_kill_by_hand_rejects_bad_spec(host, spec):
+    with pytest.raises(SystemExit):
+        pw.kill_ports([spec], args())
+    assert host.killed == []
+
+
+# --- --block PROTO:PORT: close a port to the network until --unblock --------
+
+def test_block_by_hand_drops_inbound_except_loopback(host):
+    assert pw.block_ports(["tcp:8000"], args()) == 0
+    rule = host.rule_for("input", "pw-tcp-8000")
+    assert rule is not None
+    assert 'iifname != "lo"' in rule["text"] or "iifname != lo" in rule["text"]
+    assert host.killed == []           # the service keeps running
+
+
+def test_hand_block_survives_loopback_use(host):
+    pw.block_ports(["tcp:8000"], args())
+    host.tcp_est = SS_TCP_EST + "0      0      127.0.0.1:8000 127.0.0.1:51514\n"
+    pw.run(args("block"))
+    assert "pw-tcp-8000" in blocked_ports(host)
+
+
+def test_hand_block_survives_listener_restart(host):
+    pw.block_ports(["tcp:8000"], args())
+    host.listen = SS_LISTEN.replace(DEV_SERVER, "")
+    assert ("tcp", 8000) not in pw.listeners()
+    pw.run(args("report"))             # service down while the timer runs
+    host.listen = SS_LISTEN            # and back up afterwards
+    pw.run(args("report"))
+    assert "pw-tcp-8000" in blocked_ports(host)
+
+
+def test_hand_block_is_reapplied_after_reboot(host):
+    pw.block_ports(["tcp:8000"], args())
+    host.tables = {}                   # nftables rules do not survive a reboot
+    pw.run(args("report"))
+    assert "pw-tcp-8000" in blocked_ports(host)
+
+
+def test_unblock_lifts_hand_block_for_good(host):
+    pw.block_ports(["tcp:8000"], args())
+    pw.unblock(["tcp:8000"])
+    pw.run(args("report"))
+    assert "pw-tcp-8000" not in blocked_ports(host)
+
+
+def test_hand_block_takes_over_an_automatic_block(host):
+    pw.run(args("block"))              # idle, so blocked automatically
+    pw.block_ports(["tcp:8000"], args())
+    host.tcp_est = SS_TCP_EST + "0      0      127.0.0.1:8000 127.0.0.1:51514\n"
+    pw.run(args("block"))              # would lift an automatic block
+    assert "pw-tcp-8000" in blocked_ports(host)
+    assert len([r for r in host.rules("input") if r["comment"] == "pw-tcp-8000"]) == 1
+
+
+@pytest.mark.parametrize("spec", PROTECTED)
+def test_block_by_hand_refuses_protected_or_absent_listener(host, spec):
+    host.listen = SS_LISTEN + SSHD
+    assert pw.block_ports([spec], args()) == 1
+    assert blocked_ports(host) == set()
+
+
+@pytest.mark.parametrize("spec", ["8000", "icmp:8000", "tcp:0", "tcp:65536"])
+def test_block_by_hand_rejects_bad_spec(host, spec):
+    with pytest.raises(SystemExit):
+        pw.block_ports([spec], args())
+    assert blocked_ports(host) == set()
+
+
+# --- command line -----------------------------------------------------------
+
+def test_block_flag_needs_root(host):
+    host.root = False
+    with pytest.raises(SystemExit) as e:
+        pw.main(["--block", "tcp:8000"])
+    assert "root" in str(e.value.code)
+
+
+def test_kill_flag_exit_status_is_zero_when_closed(host):
+    assert pw.main(["--kill", "tcp:8000"]) == 0
+    assert host.killed == [2231]
+
+
+def test_kill_flag_exit_status_is_nonzero_when_any_port_stays_open(host):
+    assert pw.main(["--kill", "tcp:8000", "--kill", "tcp:11987"]) == 1
+    assert host.killed == [2231]
+
+
+def test_block_flag_does_not_run_an_audit_or_kill(host):
+    assert pw.main(["--block", "tcp:8000", "--action", "kill"]) == 0
+    assert "pw-tcp-8000" in blocked_ports(host)
+    assert host.killed == []
+
+
 # --- parsing helpers -------------------------------------------------------
 
 @pytest.mark.parametrize("local,host_,port", [
@@ -341,6 +570,28 @@ def test_listeners_merge_v4_and_v6_addresses(host):
     assert lst[("udp", 49805)]["pid"] is None
     assert pw.local_only(lst[("tcp", 11987)])
     assert not pw.local_only(lst[("udp", 5353)])
+
+
+@pytest.mark.parametrize("cgroup,expected", [
+    ("0::/system.slice/devserver.service\n", ("devserver.service", False)),
+    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/vite.service\n",
+     ("vite.service", True)),
+    ("0::/user.slice/user-1000.slice/session-2.scope\n", None),           # login shell
+    ("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n", None),
+    ("0::/user.slice/user-1000.slice/user@1000.service\n", None),        # the user manager
+    # cgroup v1 / hybrid: the unit is on the name=systemd line
+    ("0::/\n12:pids:/system.slice/devserver.service\n"
+     "1:name=systemd:/system.slice/devserver.service\n", ("devserver.service", False)),
+    ("0::/system.slice/weird\\x2dname.service\n", None),               # not safe to print
+    ("0::/\n", None),
+])
+def test_systemd_unit(host, tmp_path, cgroup, expected):
+    write_cgroup(tmp_path, 4321, cgroup)
+    assert pw.systemd_unit(4321) == expected
+
+
+def test_systemd_unit_of_vanished_process_is_none(host):
+    assert pw.systemd_unit(4321) is None
 
 
 def test_snapshot_activity_reads_udp_state_column(host):

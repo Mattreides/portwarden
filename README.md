@@ -3,6 +3,8 @@
 A small Linux tool that audits listening TCP/UDP ports on a schedule and spots
 services that sit open but are never used. It reports them by default. It can
 also block them with an nftables rule or stop the process that owns them.
+To close a port you already know is unnecessary, `--block` or `--kill` it by
+hand (see [Closing a port by hand](#closing-a-port-by-hand)).
 
 Single file, Python 3 standard library only. It reads socket state from `ss`.
 
@@ -50,7 +52,8 @@ Each run:
    - `kill`: send SIGTERM to the owning process (SIGKILL with `--force`)
 6. Removes a port's block rule when the port is used again over loopback,
    when it becomes exempt (for example you allowlist it), or when its listener
-   goes away. `--unblock` removes one by hand.
+   goes away. `--unblock` removes one by hand. nftables rules do not survive a
+   reboot, so a run puts back any block its state file still lists.
 
 Output goes to stdout and is appended to `/var/log/portwarden.log`.
 
@@ -76,14 +79,45 @@ capture from a real host.
 With `--action block` the line after an idle listener reads
 `-> BLOCKED inbound tcp:3000 (loopback still allowed)`, and later runs show
 the listener as `BLOCKED`. With `--action kill` it reads
-`-> KILLED node pid=2290 (owner of tcp:3000)`.
+`-> KILLED node pid=2290 (owner of tcp:3000)`. If the process belongs to a
+systemd service, the next line names it, because systemd can start it again.
+
+## Closing a port by hand
+
+Run the audit, pick the listeners you don't need, and close them now. There is
+no idle threshold for a port you name, but the protections from step 2 still
+apply: an allowlisted, loopback-only, WireGuard or ownerless listener is refused
+with its reason, and so is a port nothing listens on.
+
+There are two ways to close a port:
+
+- **`--block tcp:8080`** closes the port to the network and leaves the service
+  running. Inbound traffic is dropped on every interface except loopback, so
+  local programs can still use it. A hand block is pinned: local use, a
+  service restart and a reboot do not lift it (a run puts the rule back after
+  a reboot). Only `--unblock tcp:8080` or `--reset` removes it. Needs root.
+- **`--kill tcp:8080`** stops the process that owns the port: SIGTERM, or
+  SIGKILL with `--force`. It then watches the port for 3 seconds and reports
+  whether the port closed, is still held because the process has not exited,
+  or was opened again by a new PID. If the process belongs to a systemd
+  service, it prints the command that keeps it closed, because otherwise the
+  service may come back:
+
+  ```
+  KILL tcp:8080 — sent SIGTERM to python3 pid=26611; watching the port
+    ! tcp:8080 is open again: python3 pid=26627
+    note: tcp:8080 belongs to devserver.service, which can start it again; to close it for good: sudo systemctl disable --now devserver.service
+  ```
+
+Both flags can be repeated and combined in one call. The exit status is 0 only
+if every named port was closed.
 
 ## Requirements
 
 - Linux with Python 3.8+
 - `ss` (iproute2)
-- `nft` (nftables), for `--action block`, `--unblock`, `--reset`, and the
-  packet counters used when running as root
+- `nft` (nftables), for `--action block`, `--block`, `--unblock`, `--reset`,
+  and the packet counters used when running as root
 - `wg` (wireguard-tools), optional: labels WireGuard ports. Without it they
   are still left alone, as `NO-OWNER`
 - systemd, only for `--install`
@@ -100,7 +134,10 @@ sudo ./portwarden.py --allow-port 8080 --allow-proc myapp
 # Block listeners that stay idle for 6 consecutive runs
 sudo ./portwarden.py --action block --threshold 6
 
-# Lift portwarden's block on one port
+# Close two ports now: block one at the firewall, stop the other's process
+sudo ./portwarden.py --block tcp:8080 --kill udp:7777
+
+# Lift portwarden's block on one port (automatic or by hand)
 sudo ./portwarden.py --unblock tcp:8080
 
 # Install as a systemd timer that runs every 15 minutes in report mode
@@ -116,9 +153,11 @@ sudo ./portwarden.py --reset
 |---|---|---|
 | `--action {report,block,kill}` | `report` | What to do with listeners idle past the threshold |
 | `--threshold N` | `3` | Consecutive idle runs before acting |
-| `--force` | off | With `kill`, send SIGKILL instead of SIGTERM |
+| `--force` | off | With `--action kill` or `--kill`, send SIGKILL instead of SIGTERM |
 | `--allow-port PORT` | | Never act on this port (repeatable) |
 | `--allow-proc NAME` | | Never act on listeners owned by this process name (repeatable) |
+| `--block PROTO:PORT` | | Close a port to the network now, e.g. `tcp:8080`, until `--unblock` (repeatable) |
+| `--kill PROTO:PORT` | | Stop the process listening on a port now, e.g. `tcp:8080`, and check that the port closed (repeatable) |
 | `--unblock PROTO:PORT` | | Remove portwarden's block on a port, e.g. `tcp:8080`, and restart its idle count (repeatable) |
 | `--install` | | Install the script and a systemd service and timer |
 | `--interval SPAN` | `10min` | Timer interval for `--install` (systemd time span) |
@@ -163,9 +202,10 @@ sudo ./portwarden.py --reset
   alone), UDP listeners stay at `no data` because the packet counters need
   nftables, and the state file under `/var/lib` cannot be saved, so idle
   counts never build up.
-- `--action block`, `--unblock`, `--install` and `--reset` refuse to run
-  without root.
-- `--action kill` without root can only signal your own processes.
+- `--action block`, `--block`, `--unblock`, `--install` and `--reset` refuse
+  to run without root.
+- `--action kill` and `--kill` without root can only signal your own
+  processes; other users' listeners show as `NO-OWNER` and are refused.
 
 ## Safety notes
 
@@ -189,7 +229,12 @@ sudo ./portwarden.py --reset
   reaches the service: use `--unblock`, or allowlist the port to keep it open
   for good.
 - **`kill` signals the first PID that `ss` reports for the socket.** If several
-  processes share the socket, others may keep it open. PID 1 is never signalled.
+  processes share the socket, others may keep it open. `--kill` reports that
+  case as the port being open again under another PID. PID 1 is never
+  signalled.
+- **Killing a service's process is temporary.** systemd restarts a unit with
+  `Restart=` set, and starts it again at boot if it is enabled. Disable the
+  unit, as the note after a kill says, or `--block` the port instead.
 - **Process-name allowlisting trusts the process name**, which any program can
   set. Treat `--allow-proc` as a convenience, not a security boundary.
 - The `inet portwarden` table is kept separate from your own firewall rules.
